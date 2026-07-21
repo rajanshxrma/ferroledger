@@ -184,8 +184,10 @@ async fn concurrent_transfers_on_same_accounts_trigger_real_retries() {
     );
 
     // Conservation still holds: no money created or destroyed by the retries.
+    // Postgres's SUM() over a BIGINT column returns NUMERIC, not BIGINT --
+    // cast explicitly so sqlx can decode it as i64.
     let total: i64 =
-        sqlx::query_scalar("SELECT SUM(balance_cents) FROM accounts WHERE id = ANY($1)")
+        sqlx::query_scalar("SELECT SUM(balance_cents)::BIGINT FROM accounts WHERE id = ANY($1)")
             .bind(vec![alice, bob])
             .fetch_one(&pool)
             .await

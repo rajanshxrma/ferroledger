@@ -112,8 +112,10 @@ async fn conservation_and_log_replay_hold_under_concurrent_transfers() {
     );
 
     // --- Check 1: conservation --------------------------------------
+    // Postgres's SUM() over a BIGINT column returns NUMERIC, not BIGINT --
+    // cast explicitly so sqlx can decode it as i64.
     let actual_total: i64 =
-        sqlx::query_scalar("SELECT SUM(balance_cents) FROM accounts WHERE id = ANY($1)")
+        sqlx::query_scalar("SELECT SUM(balance_cents)::BIGINT FROM accounts WHERE id = ANY($1)")
             .bind(&account_ids)
             .fetch_one(&pool)
             .await
@@ -135,14 +137,14 @@ async fn conservation_and_log_replay_hold_under_concurrent_transfers() {
 
     for &account_id in &account_ids {
         let credited: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE to_account_id = $1",
+            "SELECT COALESCE(SUM(amount_cents)::BIGINT, 0) FROM transactions WHERE to_account_id = $1",
         )
         .bind(account_id)
         .fetch_one(&pool)
         .await
         .expect("sum credits");
         let debited: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(amount_cents), 0) FROM transactions WHERE from_account_id = $1",
+            "SELECT COALESCE(SUM(amount_cents)::BIGINT, 0) FROM transactions WHERE from_account_id = $1",
         )
         .bind(account_id)
         .fetch_one(&pool)
