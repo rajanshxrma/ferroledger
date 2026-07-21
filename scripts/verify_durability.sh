@@ -75,9 +75,25 @@ log "step 1/6: bringing up Postgres via docker-compose"
 docker compose up -d postgres
 wait_for_postgres_healthy
 
+# BUILD_PROFILE=release by default. Override to "debug" if your toolchain
+# hits a release-only linker issue (seen on this machine: Xcode 27.0 paired
+# with rustc 1.97.1 produces a malformed sqlx-macros proc-macro dylib in
+# release mode -- "mis-aligned LINKEDIT string pool" -- reproducible
+# regardless of parallelism, disk headroom, or opt-level; unrelated to this
+# script or the ferroledger code itself). Durability is a correctness
+# property, not a performance one, so a debug binary proves it just as well.
+BUILD_PROFILE="${BUILD_PROFILE:-release}"
+if [[ "$BUILD_PROFILE" == "release" ]]; then
+  BIN_DIR="target/release"
+  BUILD_FLAG="--release"
+else
+  BIN_DIR="target/debug"
+  BUILD_FLAG=""
+fi
+
 log "step 2/6: building and starting the ferroledger server (migrations run automatically on startup)"
-cargo build --release -p ferroledger-server >/dev/null
-DATABASE_URL="$DATABASE_URL" PORT="$SERVER_PORT" ./target/release/ferroledger &
+cargo build $BUILD_FLAG -p ferroledger-server >/dev/null
+DATABASE_URL="$DATABASE_URL" PORT="$SERVER_PORT" "./${BIN_DIR}/ferroledger" &
 SERVER_PID=$!
 wait_for_server_healthy
 
