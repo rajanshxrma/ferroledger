@@ -1,14 +1,11 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! ferroledger-core: domain types, the optimistic-concurrency-control
+//! engine, and the Postgres repository layer. No HTTP concerns live here —
+//! see `ferroledger-server` for the Axum API built on top of this crate.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod domain;
+pub mod error;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use domain::{
+    apply_credit, apply_debit, Account, NewTransactionRequest, TransactionKind, TransactionRecord,
+};
+pub use error::LedgerError;
