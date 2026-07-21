@@ -1,0 +1,29 @@
+# Local development Postgres for ferroledger.
+#
+# Durability note: this image ships with Postgres's defaults of
+# `fsync = on` and `synchronous_commit = on` — a transaction is only
+# acknowledged as committed once its WAL record has been fsynced to disk.
+# ferroledger deliberately does not override either setting and does not
+# build a second, application-level write-ahead log on top of this one;
+# see the README's "Durability" section for the full reasoning and the
+# real kill-test proof (scripts/verify_durability.sh).
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: ferroledger-postgres
+    environment:
+      POSTGRES_USER: ferroledger
+      POSTGRES_PASSWORD: ferroledger
+      POSTGRES_DB: ferroledger
+    ports:
+      - "5432:5432"
+    volumes:
+      - ferroledger-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ferroledger -d ferroledger"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  ferroledger-pgdata:
