@@ -1,0 +1,173 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master, resolved 2026-07-21
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  unit-test:
+    name: unit-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master, resolved 2026-07-21
+        with:
+          toolchain: stable
+
+      - name: Run library unit tests (no database)
+        run: cargo test --workspace --lib
+
+  integration-test:
+    name: integration-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master, resolved 2026-07-21
+        with:
+          toolchain: stable
+
+      # No `services:` block here: these tests use `testcontainers` +
+      # `testcontainers-modules::postgres` to provision their own ephemeral
+      # Postgres per test, directly against the runner's Docker daemon
+      # (preinstalled on ubuntu-latest). A declared service container would
+      # sit unused since nothing reads DATABASE_URL in these test binaries.
+      - name: Run OCC + API integration tests (excluding the concurrency stress test)
+        run: |
+          cargo test -p ferroledger-core --test occ_integration
+          cargo test -p ferroledger-server --test accounts_api
+          cargo test -p ferroledger-server --test transactions_api
+
+  concurrency-stress:
+    name: concurrency-stress
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master, resolved 2026-07-21
+        with:
+          toolchain: stable
+
+      # A real gate, not advisory: this is the conservation + log-replay
+      # proof described in the README. Same self-provisioned testcontainers
+      # Postgres as the integration-test job; split into its own job purely
+      # so its (slower, higher-contention) run is visible separately in CI.
+      - name: Run concurrency conservation stress test
+        run: cargo test -p ferroledger-server --test stress_conservation -- --nocapture
+
+  load-test:
+    name: load-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    continue-on-error: true
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ferroledger
+          POSTGRES_PASSWORD: ferroledger
+          POSTGRES_DB: ferroledger
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ferroledger -d ferroledger"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgres://ferroledger:ferroledger@localhost:5432/ferroledger
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master, resolved 2026-07-21
+        with:
+          toolchain: stable
+
+      - name: Build release binaries
+        run: cargo build --release -p ferroledger-server -p ferroledger-loadgen
+
+      - name: Start server (migrations run automatically on startup)
+        run: |
+          ./target/release/ferroledger &
+          echo $! > server.pid
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8080/health > /dev/null; then
+              echo "server is healthy"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::server did not become healthy in time"
+          exit 1
+
+      - name: Run load generator (non-gating; CI-sized, shorter than the README's real run)
+        run: |
+          ./target/release/ferroledger-loadgen \
+            --url http://127.0.0.1:8080 \
+            --accounts 20 \
+            --concurrency 1,10,50 \
+            --duration-secs 10 \
+            --warmup-secs 2 \
+            | tee loadtest_results.md
+
+      - name: Stop server
+        if: always()
+        run: kill "$(cat server.pid)" 2>/dev/null || true
+
+      - name: Upload load test results
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: loadtest-results
+          path: loadtest_results.md
