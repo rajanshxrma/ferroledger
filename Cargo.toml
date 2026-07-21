@@ -13,3 +13,15 @@ license = "MIT"
 
 [profile.release]
 opt-level = 3
+
+# sqlx-macros is a proc-macro crate: host-compiled, build-time only, never
+# shipped in the release binary, so neither its optimization level nor its
+# debuginfo matters for runtime. `strip = "none"` here works around a real
+# toolchain bug (see README's build troubleshooting section): Cargo's release
+# profile passes `-C strip=debuginfo` by default, and on this machine's
+# toolchain (rustc 1.97.1 + Xcode 27 beta's linker) that strip step corrupts
+# the LINKEDIT string table of the proc-macro dylib specifically, producing
+# a dylib dyld refuses to `dlopen` ("mis-aligned LINKEDIT string pool").
+[profile.release.package.sqlx-macros]
+opt-level = 0
+strip = "none"
