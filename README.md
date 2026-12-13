@@ -7,7 +7,7 @@
 
 ## Why
 
-A ledger is one of the few backend problems where "it compiles and the happy path works" is not the bar — money has to conserve exactly, every time, including when hundreds of concurrent requests are racing to update the same two accounts. ferroledger is a from-scratch Rust/Postgres service built to that bar: integer minor-unit accounting (no floating point anywhere near money), a hand-rolled optimistic-concurrency-control (OCC) engine with an explicit compare-and-swap the caller inspects and retries on, an append-only transaction log enforced at the database level (not just by convention), and a stress test that doesn't just check the total balance came out right — it independently replays every account's history from the log and proves the materialized balance never silently diverged from it.
+A ledger is one of the few backend problems where "it compiles and the happy path works" is not the bar: money has to conserve exactly, every time, including when hundreds of concurrent requests are racing to update the same two accounts. ferroledger is a from-scratch Rust/Postgres service built to that bar: integer minor-unit accounting (no floating point anywhere near money), a hand-rolled optimistic-concurrency-control (OCC) engine with an explicit compare-and-swap the caller inspects and retries on, an append-only transaction log enforced at the database level (not just by convention), and a stress test that doesn't just check the total balance came out right, it independently replays every account's history from the log and proves the materialized balance never silently diverged from it.
 
 ## Architecture
 
@@ -35,11 +35,11 @@ flowchart TD
     Conflict -->|attempt = max_retries| Exhausted[409 concurrency_conflict]
 ```
 
-Every transfer's two account rows are read and written in **ascending `id` order**, regardless of which side is logically "from" and which is "to" — see [Optimistic concurrency control](#optimistic-concurrency-control) for why that ordering is load-bearing.
+Every transfer's two account rows are read and written in **ascending `id` order**, regardless of which side is logically "from" and which is "to": see [Optimistic concurrency control](#optimistic-concurrency-control) for why that ordering is load-bearing.
 
 ## Domain model
 
-Money is `BIGINT` cents throughout — never a floating-point type — so arithmetic is exact and overflow is a checked, explicit error rather than silent precision loss.
+Money is `BIGINT` cents throughout (never a floating-point type) so arithmetic is exact and overflow is a checked, explicit error rather than silent precision loss.
 
 ```sql
 CREATE TABLE accounts (
@@ -79,7 +79,7 @@ CREATE TRIGGER transactions_no_delete BEFORE DELETE ON transactions
     FOR EACH ROW EXECUTE FUNCTION reject_transaction_mutation();
 ```
 
-`accounts.balance_cents` is a **materialized value**, updated transactionally alongside every `transactions` insert, so reads are a single indexed row lookup instead of a log aggregation. `transactions` is the audit trail / source of truth. "Materialized balance" is a claim, not an assumption, only because the [concurrency stress test](#concurrency-correctness) independently replays every account's balance from the log and proves it always agrees with the materialized column — see that section for the real result.
+`accounts.balance_cents` is a **materialized value**, updated transactionally alongside every `transactions` insert, so reads are a single indexed row lookup instead of a log aggregation. `transactions` is the audit trail / source of truth. "Materialized balance" is a claim, not an assumption, only because the [concurrency stress test](#concurrency-correctness) independently replays every account's balance from the log and proves it always agrees with the materialized column: see that section for the real result.
 
 ## Optimistic concurrency control
 
@@ -101,19 +101,19 @@ pub async fn cas_update_balance(
 }
 ```
 
-`rows_affected() == 0` means another transaction won the race between our read and our write; the caller (`occ::apply_transaction`) sees that explicitly and retries with bounded exponential backoff plus jitter (1, 2, 4, ... capped at 64ms base, each doubled by random jitter), up to `MAX_OCC_RETRIES` (default 8, env-configurable). Exhaustion returns `LedgerError::ConflictExhausted` → HTTP 409 — never a hang.
+`rows_affected() == 0` means another transaction won the race between our read and our write; the caller (`occ::apply_transaction`) sees that explicitly and retries with bounded exponential backoff plus jitter (1, 2, 4, ... capped at 64ms base, each doubled by random jitter), up to `MAX_OCC_RETRIES` (default 8, env-configurable). Exhaustion returns `LedgerError::ConflictExhausted` → HTTP 409, never a hang.
 
-**Why this is a genuine, hand-rolled OCC scheme and not `SERIALIZABLE` renamed:** the version check is an explicit, application-visible CAS whose affected-row-count the caller inspects and acts on — the caller *knows* it lost a race and *chooses* to retry, and the `version` is directly exposed to API clients (`GET /accounts/:id` returns it) for their own optimistic writes.
+**Why this is a genuine, hand-rolled OCC scheme and not `SERIALIZABLE` renamed:** the version check is an explicit, application-visible CAS whose affected-row-count the caller inspects and acts on, the caller *knows* it lost a race and *chooses* to retry, and the `version` is directly exposed to API clients (`GET /accounts/:id` returns it) for their own optimistic writes.
 
-**Why `READ COMMITTED` (Postgres's default) is sufficient:** correctness comes from Postgres's per-statement guarantee that an `UPDATE`'s `WHERE` clause is evaluated against the row as it stands at lock-acquisition time — if another transaction bumped the version between our `SELECT` and `UPDATE`, our `UPDATE ... WHERE version = $3` matches zero rows, closing the TOCTOU race at the single-statement level regardless of isolation level. `SERIALIZABLE` would add predicate-locking overhead and higher abort rates to re-buy a guarantee this design already holds explicitly. What a DB transaction still buys (an ACID property, not isolation-level-specific): atomicity across the read + both CAS-writes + log insert, so a crash mid-transfer can't leave money debited from one account without landing in the other.
+**Why `READ COMMITTED` (Postgres's default) is sufficient:** correctness comes from Postgres's per-statement guarantee that an `UPDATE`'s `WHERE` clause is evaluated against the row as it stands at lock-acquisition time, if another transaction bumped the version between our `SELECT` and `UPDATE`, our `UPDATE ... WHERE version = $3` matches zero rows, closing the TOCTOU race at the single-statement level regardless of isolation level. `SERIALIZABLE` would add predicate-locking overhead and higher abort rates to re-buy a guarantee this design already holds explicitly. What a DB transaction still buys (an ACID property, not isolation-level-specific): atomicity across the read + both CAS-writes + log insert, so a crash mid-transfer can't leave money debited from one account without landing in the other.
 
-**Deadlock avoidance, by construction:** every transfer reads and writes its two account rows in **ascending `id` order**, regardless of which side is logically "from" and which is "to." Two concurrent transfers in opposite directions (A→B and B→A) therefore always take their locks in the same global order — they queue on the lower-id row rather than deadlock. This ordering discipline is the primary defense; Postgres's deadlock detector is not relied on to catch what this design prevents structurally.
+**Deadlock avoidance, by construction:** every transfer reads and writes its two account rows in **ascending `id` order**, regardless of which side is logically "from" and which is "to." Two concurrent transfers in opposite directions (A→B and B→A) therefore always take their locks in the same global order, they queue on the lower-id row rather than deadlock. This ordering discipline is the primary defense; Postgres's deadlock detector is not relied on to catch what this design prevents structurally.
 
 ## Durability
 
-ferroledger does not build a second, application-level write-ahead log. It leans on Postgres's own WAL, honestly: Postgres's defaults are `fsync = on` and `synchronous_commit = on` — a transaction only returns success once its WAL record has been fsynced. `docker-compose.yml` states this explicitly as a comment rather than silently assuming it.
+ferroledger does not build a second, application-level write-ahead log. It leans on Postgres's own WAL, honestly: Postgres's defaults are `fsync = on` and `synchronous_commit = on`, a transaction only returns success once its WAL record has been fsynced. `docker-compose.yml` states this explicitly as a comment rather than silently assuming it.
 
-Building an application-level WAL on top of a database that already provides this would be redundant and creates a which-log-wins authority problem with no benefit. The real claim: **after this service acknowledges a transaction (HTTP 201), the balance update and the transaction-log insert have both survived an fsync to Postgres's WAL, atomically, in the same DB transaction — a crash immediately after acknowledgment will not lose or partially apply that transaction.**
+Building an application-level WAL on top of a database that already provides this would be redundant and creates a which-log-wins authority problem with no benefit. The real claim: **after this service acknowledges a transaction (HTTP 201), the balance update and the transaction-log insert have both survived an fsync to Postgres's WAL, atomically, in the same DB transaction, a crash immediately after acknowledgment will not lose or partially apply that transaction.**
 
 This is proven, not just asserted, by `scripts/verify_durability.sh`: bring up Postgres via docker-compose, start the real server (migrations run automatically on boot), seed several deposits via curl while capturing their transaction ids, `docker kill -s SIGKILL` the Postgres container (a hard crash, not a graceful shutdown), restart the *same* container, wait for it to report healthy again, and re-GET every account and transaction created before the kill through the still-running server.
 
@@ -148,7 +148,7 @@ This is proven, not just asserted, by `scripts/verify_durability.sh`: bring up P
 [verify_durability] durability proof PASSED: all 5 accounts and transactions survived the hard kill intact
 ```
 
-(Run with the default `BUILD_PROFILE=release` — the earlier Xcode 27 beta / rustc 1.97.1 linker incompatibility that blocked `--release` builds on this machine is fixed, see the Load test results section above for the root cause and the fix. `BUILD_PROFILE=debug` remains available as a fallback since durability is a correctness property, not a performance one, and a debug binary would prove it identically.)
+(Run with the default `BUILD_PROFILE=release`: the earlier Xcode 27 beta / rustc 1.97.1 linker incompatibility that blocked `--release` builds on this machine is fixed, see the Load test results section above for the root cause and the fix. `BUILD_PROFILE=debug` remains available as a fallback since durability is a correctness property, not a performance one, and a debug binary would prove it identically.)
 
 ## API reference
 
@@ -159,7 +159,7 @@ This is proven, not just asserted, by `scripts/verify_durability.sh`: bring up P
 | `POST` | `/transactions` | Deposit, withdrawal, or transfer (tagged on `kind`) | `201` (or `200` on idempotency replay) | `404`, `422`, `409` |
 | `GET` | `/accounts/:id/transactions?limit=&before_id=` | Keyset-paginated transaction history | `200` | `404` unknown account |
 | `GET` | `/health` | Liveness/readiness (`SELECT 1`) | `200` | `503` |
-| `GET` | `/metrics` | Prometheus exposition | `200` | — |
+| `GET` | `/metrics` | Prometheus exposition | `200` |: |
 
 ### Create an account
 
@@ -186,7 +186,7 @@ POST /transactions
 }
 ```
 
-Replaying the same `idempotency_key` returns the *original* record with `"replayed": true` and status `200` — nothing new is created, and the balances are not touched twice.
+Replaying the same `idempotency_key` returns the *original* record with `"replayed": true` and status `200`, nothing new is created, and the balances are not touched twice.
 
 ### Status codes
 
@@ -198,7 +198,7 @@ Replaying the same `idempotency_key` returns the *original* record with `"replay
 
 ### Keyset pagination
 
-`GET /accounts/:id/transactions` pages by `before_id`, a cursor on the transaction `id` — **not** an offset. On an append-only log that keeps growing while a client is mid-page, offset pagination silently skips or duplicates rows as new transactions shift what "page 2" means; a keyset cursor doesn't, because it addresses a fixed point in the id sequence rather than a shifting position. Response shape:
+`GET /accounts/:id/transactions` pages by `before_id`, a cursor on the transaction `id`, **not** an offset. On an append-only log that keeps growing while a client is mid-page, offset pagination silently skips or duplicates rows as new transactions shift what "page 2" means; a keyset cursor doesn't, because it addresses a fixed point in the id sequence rather than a shifting position. Response shape:
 
 ```
 {"transactions": [...], "next_before_id": 87}
@@ -208,12 +208,12 @@ Replaying the same `idempotency_key` returns the *original* record with `"replay
 
 ## Concurrency correctness
 
-The credibility-critical test (`crates/ferroledger-server/tests/stress_conservation.rs`, run via `cargo test -p ferroledger-server --test stress_conservation -- --nocapture`): seed 10 accounts at 100,000 cents each (known total: 1,000,000 cents), then spawn 200 concurrent tokio tasks, each attempting 50 transfers of 1-50 cents between randomly chosen distinct accounts in the pool — 10,000 attempted transfers total, all racing on the same 10 rows, each with up to `MAX_OCC_RETRIES` (8) retries on a version conflict before giving up.
+The credibility-critical test (`crates/ferroledger-server/tests/stress_conservation.rs`, run via `cargo test -p ferroledger-server --test stress_conservation -- --nocapture`): seed 10 accounts at 100,000 cents each (known total: 1,000,000 cents), then spawn 200 concurrent tokio tasks, each attempting 50 transfers of 1-50 cents between randomly chosen distinct accounts in the pool, 10,000 attempted transfers total, all racing on the same 10 rows, each with up to `MAX_OCC_RETRIES` (8) retries on a version conflict before giving up.
 
 Two checks, run independently, both against the real database after every task completes:
 
-1. **Conservation** — `SELECT SUM(balance_cents) FROM accounts` still equals exactly 1,000,000 cents. No transfer created or destroyed money, even with real OCC retries happening throughout.
-2. **Log/balance agreement** — for every account, its balance is independently replayed purely from the `transactions` log (sum of credits minus debits) and asserted to *exactly* equal the materialized `balance_cents`. Conservation alone wouldn't catch a bug that moved money to the wrong account while the grand total still balanced, or a log that silently disagreed with the materialized column; this check would.
+1. **Conservation**: `SELECT SUM(balance_cents) FROM accounts` still equals exactly 1,000,000 cents. No transfer created or destroyed money, even with real OCC retries happening throughout.
+2. **Log/balance agreement**: for every account, its balance is independently replayed purely from the `transactions` log (sum of credits minus debits) and asserted to *exactly* equal the materialized `balance_cents`. Conservation alone wouldn't catch a bug that moved money to the wrong account while the grand total still balanced, or a log that silently disagreed with the materialized column; this check would.
 
 **Real result from running it on this machine:**
 
@@ -229,7 +229,7 @@ test conservation_and_log_replay_hold_under_concurrent_transfers ... ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.38s
 ```
 
-9,698 of the 10,000 attempted transfers succeeded; the remaining 302 hit bounded OCC exhaustion (`ConflictExhausted`) under this level of contention — 200 tasks racing on just 10 rows means retries alone can't always resolve a conflict within 8 attempts, and the design's answer to that is a prompt, explicit rejection, not a hang or a silent partial apply. Both checks passed on the accounts that did settle: conservation held exactly (1,000,000 cents in, 1,000,000 cents out), and the materialized balance matched the log-replayed balance for all 10 accounts, with zero divergence.
+9,698 of the 10,000 attempted transfers succeeded; the remaining 302 hit bounded OCC exhaustion (`ConflictExhausted`) under this level of contention: 200 tasks racing on just 10 rows means retries alone can't always resolve a conflict within 8 attempts, and the design's answer to that is a prompt, explicit rejection, not a hang or a silent partial apply. Both checks passed on the accounts that did settle: conservation held exactly (1,000,000 cents in, 1,000,000 cents out), and the materialized balance matched the log-replayed balance for all 10 accounts, with zero divergence.
 
 ## Load test results
 
@@ -241,7 +241,7 @@ cargo run --release -p ferroledger-loadgen -- \
   --duration-secs 15 --warmup-secs 3
 ```
 
-**Real numbers from a `--release` run on this machine** (Apple M1, 8 cores — 4 performance + 4 efficiency; client and server co-located over loopback, so this is optimistic relative to a real network path, not a claim about production latency):
+**Real numbers from a `--release` run on this machine** (Apple M1, 8 cores: 4 performance + 4 efficiency; client and server co-located over loopback, so this is optimistic relative to a real network path, not a claim about production latency):
 
 | Concurrency | Requests | Errors | Throughput (req/s) | p50 (ms) | p95 (ms) | p99 (ms) |
 |---|---|---|---|---|---|---|
@@ -253,9 +253,9 @@ cargo run --release -p ferroledger-loadgen -- \
 
 Three honesty notes on these specific numbers:
 
-- **The release build had a real toolchain issue, since fixed.** Cargo's release profile passes `-C strip=debuginfo` by default; on this machine's toolchain (rustc 1.97.1 + Xcode 27 beta's linker) that strip step corrupted the LINKEDIT string table of the `sqlx-macros` proc-macro dylib specifically (`mis-aligned LINKEDIT string pool`, reproducible from a clean `cargo clean`, independent of parallelism/disk headroom/opt-level). Since `sqlx-macros` is a host-compiled, build-time-only crate never shipped in the binary, neither its optimization level nor its debug info matters for runtime — the fix (`crates` root `Cargo.toml`) pins just that one package to `opt-level = 0, strip = "none"`, leaving the real release profile for every runtime crate untouched. The numbers above are from that fixed, genuinely optimized `--release` build, not a debug fallback.
-- **This run happened on a machine under real background load** (concurrent unrelated work, OS-level cache cleanup, and system indexing all running at the same time) — the concurrency-50 row's 59% error rate is visibly out of trend with concurrency-10 and concurrency-100 on either side of it, which reads as contention noise from that background load coinciding with that specific window, not a real architectural cliff at exactly 50 concurrent clients. Reported as measured rather than smoothed over or re-run until it looked cleaner.
-- **The errors themselves are not defects.** At concurrency 50-200 against only 20 accounts, the pool of accounts is small relative to the number of racing writers; a nonzero fraction of transfers exhaust their bounded OCC retries (`409 concurrency_conflict`) rather than resolve. The server logs no 500s or panics during any run — only slow-statement warnings from `sqlx` as the small connection pool (20 connections) queues requests under 100-200-way concurrency. This is the bounded-retry design working as intended: a prompt, explicit rejection under heavy contention on a small account pool, never a hang.
+- **The release build had a real toolchain issue, since fixed.** Cargo's release profile passes `-C strip=debuginfo` by default; on this machine's toolchain (rustc 1.97.1 + Xcode 27 beta's linker) that strip step corrupted the LINKEDIT string table of the `sqlx-macros` proc-macro dylib specifically (`mis-aligned LINKEDIT string pool`, reproducible from a clean `cargo clean`, independent of parallelism/disk headroom/opt-level). Since `sqlx-macros` is a host-compiled, build-time-only crate never shipped in the binary, neither its optimization level nor its debug info matters for runtime: the fix (`crates` root `Cargo.toml`) pins just that one package to `opt-level = 0, strip = "none"`, leaving the real release profile for every runtime crate untouched. The numbers above are from that fixed, genuinely optimized `--release` build, not a debug fallback.
+- **This run happened on a machine under real background load** (concurrent unrelated work, OS-level cache cleanup, and system indexing all running at the same time): the concurrency-50 row's 59% error rate is visibly out of trend with concurrency-10 and concurrency-100 on either side of it, which reads as contention noise from that background load coinciding with that specific window, not a real architectural cliff at exactly 50 concurrent clients. Reported as measured rather than smoothed over or re-run until it looked cleaner.
+- **The errors themselves are not defects.** At concurrency 50-200 against only 20 accounts, the pool of accounts is small relative to the number of racing writers; a nonzero fraction of transfers exhaust their bounded OCC retries (`409 concurrency_conflict`) rather than resolve. The server logs no 500s or panics during any run: only slow-statement warnings from `sqlx` as the small connection pool (20 connections) queues requests under 100-200-way concurrency. This is the bounded-retry design working as intended: a prompt, explicit rejection under heavy contention on a small account pool, never a hang.
 
 ## Build, test, run
 
@@ -314,4 +314,4 @@ ferroledger/
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT: see [LICENSE](LICENSE).
