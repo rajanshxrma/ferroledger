@@ -312,6 +312,8 @@ ferroledger/
 └── .github/workflows/ci.yml
 ```
 
+Found this useful? A star helps other people find the project.
+
 ## License
 
 MIT: see [LICENSE](LICENSE).
